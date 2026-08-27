@@ -182,7 +182,10 @@ class GoogleDV360Client:
         """
         m = self.service.queries().reports().get(queryId=report_id, reportId=run_id)
         while True:  # TODO: consider some timeout - currently we terminate on 'DONE' or abort on error
-            response = m.execute()
+            # Report polling can span many minutes, so a transient 5xx/429 from the API is
+            # retried here instead of aborting the whole run. A persistent error still
+            # propagates once the attempts are exhausted.
+            response = self._execute_with_retry(m)
             state = response["metadata"]["status"]["state"]
             logging.info(f"Checking report state : {state}")
             if state == "DONE":
