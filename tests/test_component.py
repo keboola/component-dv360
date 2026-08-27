@@ -8,7 +8,7 @@ from googleapiclient.errors import HttpError
 
 from component import Component
 from configuration import Configuration, Destination, ReportSettings, TimeRange
-from google_dv360 import GoogleDV360Client
+from google_dv360 import GoogleDV360Client, GoogleDV360ClientException
 
 
 class TestGetExistingReportId(unittest.TestCase):
@@ -163,6 +163,88 @@ class TestExecuteWithRetry(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(request.execute.call_count, 1)
         mock_sleep.assert_not_called()
+
+
+class TestWaitReportTransientErrors(unittest.TestCase):
+    """Regression tests for the transient-error retry on the report-polling call.
+
+    Covers the production failure: ``queries().reports().get()`` returned HTTP 500
+    ("Unknown Error") partway through polling, which crashed the job with an opaque
+    internal error (exit 2). Polling must now ride out a transient blip, while a
+    persistent error still fails the job and every pre-existing outcome is unchanged.
+    """
+
+    @staticmethod
+    def _http_error(status: int) -> HttpError:
+        class _Resp:
+            def __init__(self, s):
+                self.status = s
+                self.reason = f"HTTP {s}"
+
+        return HttpError(_Resp(status), b"")
+
+    @staticmethod
+    def _done_response() -> dict:
+        return {
+            "metadata": {
+                "status": {"state": "DONE"},
+                "googleCloudStoragePath": "https://example.invalid/report.csv",
+            }
+        }
+
+    def _make_client(self, side_effect):
+        # Bypass __init__ (it performs OAuth/network setup) and stub the discovery chain.
+        client = GoogleDV360Client.__new__(GoogleDV360Client)
+        request = MagicMock()
+        request.execute.side_effect = side_effect
+        client.service = MagicMock()
+        client.service.queries.return_value.reports.return_value.get.return_value = request
+        return client, request
+
+    @patch("google_dv360.client.time.sleep", return_value=None)
+    def test_transient_500_during_polling_is_absorbed(self, mock_sleep):
+        """The blip seen in production: one 500, then the report resolves normally."""
+        done = self._done_response()
+        client, request = self._make_client([self._http_error(500), done])
+
+        result = client.wait_report("111", "222")
+
+        self.assertEqual(result, done)
+        self.assertEqual(request.execute.call_count, 2)
+
+    @patch("google_dv360.client.time.sleep", return_value=None)
+    def test_persistent_500_during_polling_still_raises(self, mock_sleep):
+        """A real outage is not swallowed — the attempts are exhausted and the error propagates."""
+        client, request = self._make_client(self._http_error(500))
+
+        with self.assertRaises(HttpError) as ctx:
+            client.wait_report("111", "222")
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(request.execute.call_count, 5)
+
+    @patch("google_dv360.client.time.sleep", return_value=None)
+    def test_happy_path_polls_once_and_returns_report(self, mock_sleep):
+        """A report that is already DONE behaves exactly as before: one call, no waiting."""
+        done = self._done_response()
+        client, request = self._make_client([done])
+
+        result = client.wait_report("111", "222")
+
+        self.assertEqual(result, done)
+        self.assertEqual(request.execute.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @patch("google_dv360.client.time.sleep", return_value=None)
+    def test_failed_report_state_still_raises_client_exception(self, mock_sleep):
+        """A report the API reports as FAILED is untouched — still a user-facing exception."""
+        failed = {"metadata": {"status": {"state": "FAILED"}}, "params": {"type": "STANDARD"}}
+        client, request = self._make_client([failed])
+
+        with self.assertRaises(GoogleDV360ClientException):
+            client.wait_report("111", "222")
+
+        self.assertEqual(request.execute.call_count, 1)
 
 
 if __name__ == "__main__":
